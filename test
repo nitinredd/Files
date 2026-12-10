@@ -1,1 +1,2240 @@
-        test
+"""
+LLM integration module with token tracking and cost logging.
+
+This module calls Gemini through either Vertex AI or the configured
+LiteLLM native Gemini route.
+
+Credential separation:
+
+Credential separation:
+    VERTEX_CREDENTIALS_PATH
+
+- Google Cloud Storage:
+    GCS_CREDENTIALS_PATH
+
+This module intentionally does not read GCS_CREDENTIALS_PATH.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import mimetypes
+import os
+import threading
+import time
+import uuid
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional, TypeVar
+
+import google.auth
+from google import genai
+from google.genai import types as genai_types
+from google.api_core.exceptions import (
+    Forbidden,
+    GoogleAPIError,
+    PermissionDenied,
+    ResourceExhausted,
+    ServiceUnavailable,
+    TooManyRequests,
+)
+from google.auth.credentials import Credentials
+from google.auth.transport.requests import Request
+from google.oauth2 import service_account
+
+import vertexai
+from vertexai.generative_models import (
+    GenerationConfig,
+    GenerativeModel,
+    Part,
+    Tool,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Generic type used by the timeout helper
+# ---------------------------------------------------------------------------
+
+T = TypeVar("T")
+
+
+# ---------------------------------------------------------------------------
+# Timeouts and adaptive thresholds
+# ---------------------------------------------------------------------------
+
+# Maximum time allowed for a single LLM request.
+GENERATE_TIMEOUT_SECONDS = int(
+    os.getenv(
+        "COLLATOR_LLM_TIMEOUT_SECONDS",
+        "1200",
+    )
+)
+
+GENERATE_TIMEOUT_SECONDS = min(
+    GENERATE_TIMEOUT_SECONDS,
+    1200,
+)
+
+
+class LLMTimeoutError(TimeoutError):
+    """Raised when a single Gemini request exceeds the timeout limit."""
+
+# Estimated token count above which Google Search grounding is disabled.
+SEARCH_TOKEN_THRESHOLD = int(
+    os.getenv(
+        "COLLATOR_SEARCH_DISABLE_THRESHOLD",
+        "150000",
+    )
+)
+
+# Streaming is disabled by default because the current checklist use case
+# performs many concurrent short calls. Non-streaming is more predictable.
+#
+# To enable:
+#
+#     ENABLE_LLM_STREAMING=true
+ENABLE_LLM_STREAMING = (
+    os.getenv(
+        "ENABLE_LLM_STREAMING",
+        "false",
+    )
+    .strip()
+    .lower()
+    in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Usage context propagation (request_id / session_id / user_id)
+# ---------------------------------------------------------------------------
+#
+# Set once per report-generation run (see api.py / gcs.py) so every LLM call
+# made anywhere in that run's call tree is attributable to the same run and
+# user, without threading extra parameters through every agent/skill.
+
+_request_id_ctx: ContextVar[str] = ContextVar("llm_request_id", default="")
+_session_id_ctx: ContextVar[str] = ContextVar("llm_session_id", default="")
+_user_id_ctx: ContextVar[str] = ContextVar("llm_user_id", default="")
+
+
+def set_usage_context(
+    *,
+    request_id: str | None = None,
+    session_id: str | None = None,
+    user_id: str | None = None,
+) -> tuple[Any, Any, Any]:
+    """
+    Bind request/session/user identifiers for usage records created from
+    this point on this thread/task. Returns reset tokens for
+    ``reset_usage_context``.
+    """
+
+    return (
+        _request_id_ctx.set(request_id or ""),
+        _session_id_ctx.set(session_id or ""),
+        _user_id_ctx.set(user_id or ""),
+    )
+
+
+def reset_usage_context(
+    tokens: tuple[Any, Any, Any],
+) -> None:
+    """Undo a prior ``set_usage_context`` call."""
+
+    _request_id_ctx.reset(tokens[0])
+    _session_id_ctx.reset(tokens[1])
+    _user_id_ctx.reset(tokens[2])
+
+
+def get_usage_request_id() -> str:
+    """Return the request ID currently bound to this execution context."""
+
+    return _request_id_ctx.get()
+
+
+# ---------------------------------------------------------------------------
+# Token and cost tracking
+# ---------------------------------------------------------------------------
+
+LOG_FILE = Path(
+    os.getenv(
+        "LLM_USAGE_LOG_FILE",
+        str(Path(__file__).resolve().parents[1] / "logs" / "llm_usage.csv"),
+    )
+)
+
+# Protect CSV writes when multiple checklist rows run concurrently.
+_USAGE_LOG_LOCK = threading.Lock()
+
+_HEADER_MIGRATED = False
+_FALLBACK_LOG_FILE = LOG_FILE.with_name(
+    f"{LOG_FILE.stem}_fallback_{os.getpid()}{LOG_FILE.suffix}"
+)
+
+
+@dataclass
+class UsageRecord:
+    """
+    Usage details for one Gemini request.
+    """
+
+    timestamp: str
+    model: str
+    operation: str
+
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+    cost_inr: float
+    duration_ms: float = 0.0
+    notes: str = ""
+
+    # Observability: identifies which run/user/call this row belongs to.
+    request_id: str = ""
+    session_id: str = ""
+    call_id: str = ""
+    user_id: str = ""
+    provider: str = "gemini"
+    token_source: str = ""
+    pricing_source: str = ""
+    status: str = "success"
+    error_type: str = ""
+
+
+# Built-in fallback rates, used only when a model is not present in the
+# external pricing file below. Unknown models use the default entry.
+PRICING: dict[str, dict[str, float]] = {
+    "gemini-2.5-pro": {
+        "input": 1.25,
+        "output": 10.00,
+    },
+    "gemini-2.5-flash": {
+        "input": 0.15,
+        "output": 0.60,
+    },
+    "gemini-2.5-flash-001": {
+        "input": 0.15,
+        "output": 0.60,
+    },
+    "gemini-2.0-flash": {
+        "input": 0.10,
+        "output": 0.40,
+    },
+    "default": {
+        "input": 0.15,
+        "output": 0.60,
+    },
+}
+
+# Owner-maintained pricing JSON. Missing/invalid files silently fall back to
+# PRICING above; a pricing-file problem must never block report generation.
+MODEL_PRICING_FILE = Path(
+    os.getenv(
+        "MODEL_PRICING_FILE",
+        str(Path(__file__).resolve().parent.parent / "model_pricing.json"),
+    )
+)
+
+
+def _load_external_pricing() -> dict[str, dict[str, float]]:
+    """
+    Load Gemini INR rates from the converted JSON pricing file.
+    """
+
+    if not MODEL_PRICING_FILE.is_file():
+        return {}
+
+    try:
+        raw = json.loads(
+            MODEL_PRICING_FILE.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "Could not read pricing file %s: %s",
+            MODEL_PRICING_FILE,
+            exc,
+        )
+        return {}
+
+    models = raw.get("models", raw) if isinstance(raw, dict) else {}
+
+    parsed: dict[str, dict[str, float]] = {}
+
+    for name, rates in (models or {}).items():
+        if not isinstance(rates, dict):
+            continue
+
+        try:
+            parsed[name] = {
+                "input": float(
+                    rates.get("input_per_million", rates.get("input"))
+                ),
+                "output": float(
+                    rates.get("output_per_million", rates.get("output"))
+                ),
+            }
+        except (TypeError, ValueError):
+            logger.warning(
+                "Skipping invalid pricing entry for model %r in %s",
+                name,
+                MODEL_PRICING_FILE,
+            )
+
+    return parsed
+
+
+_EXTERNAL_PRICING = _load_external_pricing()
+
+
+def _utc_now() -> str:
+    """
+    Return the current UTC timestamp in ISO 8601 format.
+    """
+
+    return (
+        datetime.now(timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _calculate_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> tuple[float, str]:
+    """
+    Estimate request cost in INR from configured token rates.
+
+    Returns ``(estimated_cost_inr, pricing_source)``. ``pricing_source`` is
+    ``"configured_pricing_file"`` when the model's rate came from
+    ``MODEL_PRICING_FILE``,
+    otherwise ``"code_default"``.
+    """
+
+    pricing = _EXTERNAL_PRICING.get(model)
+    pricing_source = "configured_pricing_file"
+
+    if pricing is None:
+        pricing = PRICING.get(
+            model,
+            PRICING["default"],
+        )
+        pricing_source = "code_default"
+
+    input_cost = (
+        input_tokens / 1_000_000
+    ) * pricing["input"]
+
+    output_cost = (
+        output_tokens / 1_000_000
+    ) * pricing["output"]
+
+    return (
+        round(
+            input_cost + output_cost,
+            6,
+        ),
+        pricing_source,
+    )
+
+
+_USAGE_CSV_HEADER = [
+    "timestamp",
+    "model",
+    "operation",
+    "notes",
+    "session_id",
+    "call_id",
+    "user_id",
+    "provider",
+    "token_source",
+    "pricing_source",
+    "status",
+    "error_type",
+    "request_id",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cost_inr",
+    "duration_ms",
+]
+
+
+def _migrate_usage_header() -> None:
+    """
+    Upgrade an existing CSV's header and remap historical rows by name.
+
+    This is required when columns are reordered: changing only the header
+    would associate old values with the wrong fields.
+    """
+
+    if not LOG_FILE.exists():
+        return
+
+    try:
+        with LOG_FILE.open(
+            "r", newline="", encoding="utf-8"
+        ) as file_handle:
+            reader = csv.DictReader(file_handle)
+            rows = list(reader)
+            existing_header = reader.fieldnames or []
+    except OSError:
+        return
+
+    if not existing_header:
+        return
+
+    if existing_header == _USAGE_CSV_HEADER:
+        return
+
+    temporary_path = LOG_FILE.with_name(
+        f".{LOG_FILE.name}.tmp"
+    )
+
+    try:
+        with temporary_path.open(
+            "w", newline="", encoding="utf-8"
+        ) as file_handle:
+            writer = csv.DictWriter(
+                file_handle,
+                fieldnames=_USAGE_CSV_HEADER,
+                extrasaction="ignore",
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+
+        temporary_path.replace(LOG_FILE)
+    except OSError:
+        try:
+            temporary_path.unlink()
+        except OSError:
+            pass
+
+
+def log_usage(
+    record: UsageRecord,
+) -> None:
+    """
+    Append a usage record to the CSV file safely.
+
+    A lock prevents concurrent checklist-row tasks from interleaving
+    writes to the CSV.
+    """
+
+    global _HEADER_MIGRATED
+
+    with _USAGE_LOG_LOCK:
+        LOG_FILE.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        if not _HEADER_MIGRATED:
+            _migrate_usage_header()
+            _HEADER_MIGRATED = True
+
+        row = [
+            record.timestamp,
+            record.model,
+            record.operation,
+            record.notes,
+            record.session_id,
+            record.call_id,
+            record.user_id,
+            record.provider,
+            record.token_source,
+            record.pricing_source,
+            record.status,
+            record.error_type,
+            record.request_id,
+            record.input_tokens,
+            record.output_tokens,
+            record.total_tokens,
+            record.cost_inr,
+            record.duration_ms,
+        ]
+
+        try:
+            _append_usage_row(LOG_FILE, row)
+        except PermissionError:
+            logger.warning(
+                "Usage log is locked or not writable: %s. "
+                "Writing this row to %s instead.",
+                LOG_FILE,
+                _FALLBACK_LOG_FILE,
+            )
+            _append_usage_row(_FALLBACK_LOG_FILE, row)
+
+
+def _append_usage_row(
+    path: Path,
+    row: list[Any],
+) -> None:
+    """Append one usage row and create the current schema when needed."""
+
+    file_exists = path.exists()
+    with path.open(
+        "a",
+        newline="",
+        encoding="utf-8",
+    ) as file_handle:
+        writer = csv.writer(file_handle)
+        if not file_exists:
+            writer.writerow(_USAGE_CSV_HEADER)
+        writer.writerow(row)
+
+
+def summarize_usage_for_request(
+    request_id: str,
+) -> dict[str, Any]:
+    """
+    Aggregate token/cost totals for one ``request_id`` from the shared
+    usage CSV. Used to show a run's cost to the calling user.
+    """
+
+    totals = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "estimated_cost_inr": 0.0,
+        "llm_calls": 0,
+    }
+
+    if not request_id or not LOG_FILE.exists():
+        return totals
+
+    with _USAGE_LOG_LOCK:
+        with LOG_FILE.open(
+            "r", newline="", encoding="utf-8"
+        ) as file_handle:
+            reader = csv.DictReader(file_handle)
+
+            for row in reader:
+                if row.get("request_id") != request_id:
+                    continue
+
+                totals["input_tokens"] += int(row.get("input_tokens") or 0)
+                totals["output_tokens"] += int(row.get("output_tokens") or 0)
+                totals["estimated_cost_inr"] += float(row.get("cost_inr") or 0.0)
+                totals["llm_calls"] += 1
+
+    totals["total_tokens"] = (
+        totals["input_tokens"] + totals["output_tokens"]
+    )
+    totals["estimated_cost_inr"] = round(totals["estimated_cost_inr"], 6)
+
+    return totals
+
+
+# ---------------------------------------------------------------------------
+# Gemini client
+# ---------------------------------------------------------------------------
+
+class GeminiClient:
+    """
+    Gemini client with:
+
+    - Vertex AI or LiteLLM native Gemini routing
+    - Local-file input support
+    - Optional streaming
+    - Request timeout handling
+    - Token tracking
+    - Cost estimation
+    - Optional Google Search grounding
+    """
+
+    def __init__(
+        self,
+        service_account_path: str | None = None,
+    ) -> None:
+        """
+        Initialize the configured Gemini provider.
+
+        Credential resolution order:
+
+        1. service_account_path argument
+        2. VERTEX_CREDENTIALS_PATH
+        3. VERTEX_SERVICE_ACCOUNT_JSON
+        4. Application Default Credentials
+
+        GOOGLE_APPLICATION_CREDENTIALS is intentionally not read
+        directly here. This prevents the GCS credential from being
+        selected accidentally.
+
+        Set LLM_PROVIDER=litellm_gemini to use the LiteLLM /gemini route.
+        """
+
+        self.provider = (
+            self._clean_env_value(
+                os.getenv("LLM_PROVIDER")
+            )
+            or "vertex"
+        ).lower()
+
+        model_env_name = (
+            "LITELLM_MODEL"
+            if self.provider == "litellm_gemini"
+            else "MODEL"
+        )
+        self.model_name = (
+            self._clean_env_value(
+                os.getenv(model_env_name)
+            )
+            or self._clean_env_value(
+                os.getenv("MODEL")
+            )
+            or "gemini-2.5-pro"
+        )
+
+        self.project_id = (
+            self._clean_env_value(
+                os.getenv("PROJECT_ID")
+            )
+            or self._clean_env_value(
+                os.getenv(
+                    "GOOGLE_CLOUD_PROJECT"
+                )
+            )
+            or self._clean_env_value(
+                os.getenv("GCLOUD_PROJECT")
+            )
+        )
+
+        self.location = (
+            self._clean_env_value(
+                os.getenv("LOCATION")
+            )
+            or self._clean_env_value(
+                os.getenv("REGION")
+            )
+            or "global"
+        )
+
+        self.litellm_base_url: str | None = None
+        self.litellm_client: genai.Client | None = None
+        self.credentials: Credentials | None = None
+        self.credential_description = ""
+        self.service_account_email = ""
+        self.model: GenerativeModel | None = None
+
+        if self.provider == "litellm_gemini":
+            base_url = self._clean_env_value(
+                os.getenv("LITELLM_BASE_URL")
+            )
+            api_key = self._clean_env_value(
+                os.getenv("LITELLM_API_KEY")
+            )
+            if not base_url:
+                raise ValueError(
+                    "LITELLM_BASE_URL is required when "
+                    "LLM_PROVIDER=litellm_gemini."
+                )
+            if not api_key:
+                raise ValueError(
+                    "LITELLM_API_KEY is required when "
+                    "LLM_PROVIDER=litellm_gemini."
+                )
+
+            base_url = base_url.rstrip("/")
+            self.litellm_base_url = (
+                base_url
+                if base_url.endswith("/gemini")
+                else f"{base_url}/gemini"
+            )
+            self.credential_description = "litellm_api_key"
+
+            # Keep the gateway's required auth header explicit. api_key is
+            # also supplied as expected by google-genai's client interface.
+            gateway_headers = {
+                "x-litellm-api-key": api_key,
+            }
+            iap_token = self._clean_env_value(
+                os.getenv("LITELLM_IAP_TOKEN")
+            )
+            if iap_token:
+                gateway_headers["Authorization"] = (
+                    f"Bearer {iap_token}"
+                )
+
+            self.litellm_client = genai.Client(
+                api_key=api_key,
+                http_options=genai_types.HttpOptions(
+                    base_url=self.litellm_base_url,
+                    headers=gateway_headers,
+                ),
+            )
+
+            logger.info(
+                "Initialized LiteLLM Gemini: base_url=%s, model=%s, streaming=%s",
+                self.litellm_base_url,
+                self.model_name,
+                ENABLE_LLM_STREAMING,
+            )
+
+        elif self.provider == "vertex":
+            self._initialize_vertex(service_account_path)
+
+        else:
+            raise ValueError(
+                "Unsupported LLM_PROVIDER value. Use 'vertex' or "
+                "'litellm_gemini'."
+            )
+
+        self.usage_provider = (
+            "gemini"
+            if self.provider == "vertex"
+            else "litellm_gemini"
+        )
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
+        self.total_cost = 0.0
+
+        # Multiple checklist rows may use this client concurrently.
+        self._usage_totals_lock = threading.Lock()
+
+    def _initialize_vertex(
+        self,
+        service_account_path: str | None,
+    ) -> None:
+        """Initialize Vertex AI and resolve its dedicated credentials."""
+
+        (
+            credentials,
+            credential_project,
+            credential_description,
+            service_account_email,
+        ) = self._load_vertex_credentials(
+            service_account_path
+        )
+
+        # The explicit API project is preferred over the project stored
+        # inside the credential file.
+        if not self.project_id:
+            self.project_id = (
+                credential_project
+            )
+
+        if not self.project_id:
+            raise ValueError(
+                "Unable to resolve the Vertex AI project. "
+                "Set PROJECT_ID or GOOGLE_CLOUD_PROJECT."
+            )
+
+        self.credentials = credentials
+        self.credential_description = (
+            credential_description
+        )
+        self.service_account_email = (
+            service_account_email
+        )
+
+        logger.info(
+            "Initializing Vertex AI: project=%s, "
+            "location=%s, model=%s, credentials=%s, "
+            "principal=%s, streaming=%s",
+            self.project_id,
+            self.location,
+            self.model_name,
+            self.credential_description,
+            self.service_account_email,
+            ENABLE_LLM_STREAMING,
+        )
+
+        vertexai.init(
+            project=self.project_id,
+            location=self.location,
+            credentials=self.credentials,
+        )
+
+        self.model = GenerativeModel(
+            self.model_name
+        )
+
+
+    # -----------------------------------------------------------------------
+    # Environment and credential helpers
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _clean_env_value(
+        value: str | None,
+    ) -> str | None:
+        """
+        Trim whitespace and surrounding quotes from an env value.
+        """
+
+        if value is None:
+            return None
+
+        cleaned = (
+            value.strip()
+            .strip('"')
+            .strip("'")
+            .strip()
+        )
+
+        return cleaned or None
+
+    @staticmethod
+    def _sanitize_env_path(
+        raw_path: str | None,
+    ) -> Path:
+        """
+        Normalize a file path supplied through an environment variable.
+        """
+
+        if not raw_path:
+            raise ValueError(
+                "The Vertex AI service-account path is missing. "
+                "Set VERTEX_CREDENTIALS_PATH."
+            )
+
+        value = (
+            raw_path.strip()
+            .strip('"')
+            .strip("'")
+        )
+
+        return Path(
+            value
+        ).expanduser()
+
+    @staticmethod
+    def _load_vertex_credentials(
+        service_account_path: str | None,
+    ) -> tuple[
+        Credentials,
+        str | None,
+        str,
+        str,
+    ]:
+        """
+        Load credentials used only for Vertex AI.
+
+        Returns:
+            credentials
+            credential project ID
+            credential description
+            service-account email or credential type
+        """
+
+        scopes = [
+            "https://www.googleapis.com/auth/cloud-platform",
+        ]
+
+        credentials_path = (
+            service_account_path
+            or GeminiClient._clean_env_value(
+                os.getenv(
+                    "VERTEX_CREDENTIALS_PATH"
+                )
+            )
+        )
+
+        if credentials_path:
+            path = GeminiClient._sanitize_env_path(
+                credentials_path
+            )
+
+            if not path.is_file():
+                raise FileNotFoundError(
+                    "Vertex AI service-account JSON "
+                    f"was not found: {path}"
+                )
+
+            try:
+                credentials = (
+                    service_account
+                    .Credentials
+                    .from_service_account_file(
+                        str(path),
+                        scopes=scopes,
+                    )
+                )
+
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "The Vertex AI credential file is "
+                    f"not valid JSON: {path}"
+                ) from exc
+
+            except Exception as exc:
+                raise ValueError(
+                    "Unable to load the Vertex AI "
+                    f"credential file '{path}': {exc}"
+                ) from exc
+
+            credentials.refresh(
+                Request()
+            )
+
+            return (
+                credentials,
+                credentials.project_id,
+                (
+                    "service_account_file:"
+                    f"{path.name}"
+                ),
+                credentials.service_account_email,
+            )
+
+        # Optional deployment mechanism where the complete Vertex
+        # service-account JSON is stored in an environment variable.
+        service_account_json = (
+            GeminiClient._clean_env_value(
+                os.getenv(
+                    "VERTEX_SERVICE_ACCOUNT_JSON"
+                )
+            )
+        )
+
+        if service_account_json:
+            try:
+                service_account_info = json.loads(
+                    service_account_json
+                )
+
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "VERTEX_SERVICE_ACCOUNT_JSON "
+                    "contains invalid JSON."
+                ) from exc
+
+            credentials = (
+                service_account
+                .Credentials
+                .from_service_account_info(
+                    service_account_info,
+                    scopes=scopes,
+                )
+            )
+
+            credentials.refresh(
+                Request()
+            )
+
+            return (
+                credentials,
+                service_account_info.get(
+                    "project_id"
+                ),
+                "service_account_json_env",
+                service_account_info.get(
+                    "client_email",
+                    "unknown-service-account",
+                ),
+            )
+
+        # ADC is retained for Cloud Run, where the preferred design is
+        # to attach a runtime service account rather than mount a key.
+        credentials, detected_project = (
+            google.auth.default(
+                scopes=scopes
+            )
+        )
+
+        credentials.refresh(
+            Request()
+        )
+
+        principal = getattr(
+            credentials,
+            "service_account_email",
+            type(credentials).__name__,
+        )
+
+        return (
+            credentials,
+            detected_project,
+            (
+                "application_default_credentials:"
+                f"{type(credentials).__name__}"
+            ),
+            principal,
+        )
+
+    # -----------------------------------------------------------------------
+    # Timeout helper
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _run_with_timeout(
+        function: Callable[[], T],
+        timeout_seconds: int,
+    ) -> T:
+        """
+        Run a blocking function in a daemon thread.
+
+        Raises TimeoutError if execution exceeds timeout_seconds.
+        """
+
+        result: list[T | None] = [
+            None
+        ]
+
+        error: list[BaseException | None] = [
+            None
+        ]
+
+        def _target() -> None:
+            try:
+                result[0] = function()
+
+            except BaseException as exc:
+                error[0] = exc
+
+        worker = threading.Thread(
+            target=_target,
+            daemon=True,
+        )
+
+        worker.start()
+        worker.join(
+            timeout=timeout_seconds
+        )
+
+        if worker.is_alive():
+            raise LLMTimeoutError(
+                "The LLM call exceeded "
+                f"{timeout_seconds} seconds. "
+                "Increase COLLATOR_LLM_TIMEOUT_SECONDS "
+                "or reduce the request size."
+            )
+
+        if error[0] is not None:
+            raise error[0]
+
+        return result[0]  # type: ignore[return-value]
+
+    # -----------------------------------------------------------------------
+    # Input and response helpers
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _estimate_tokens_from_parts(
+        prompt: str,
+        file_paths: list[str],
+    ) -> int:
+        """
+        Estimate input tokens from prompt characters and file bytes.
+
+        This is a fallback estimate, not official usage metadata.
+        """
+
+        total_size = len(
+            prompt.encode(
+                "utf-8"
+            )
+        )
+
+        for file_path in file_paths:
+            try:
+                total_size += Path(
+                    file_path
+                ).stat().st_size
+
+            except OSError:
+                continue
+
+        return max(
+            1,
+            total_size // 4,
+        )
+
+    @staticmethod
+    def _resolve_mime_type(
+        file_path: str,
+    ) -> str:
+        """
+        Resolve a MIME type for a local input file.
+        """
+
+        mime_type, _ = mimetypes.guess_type(
+            file_path
+        )
+
+        if mime_type:
+            return mime_type
+
+        suffix = Path(
+            file_path
+        ).suffix.lower()
+
+        fallback_types = {
+            ".json": "application/json",
+            ".md": "text/markdown",
+            ".txt": "text/plain",
+            ".csv": "text/csv",
+            ".pdf": "application/pdf",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }
+
+        return fallback_types.get(
+            suffix,
+            "application/octet-stream",
+        )
+
+    @staticmethod
+    def _extract_response_text(
+        response: Any,
+    ) -> str:
+        """
+        Extract text safely from a Vertex AI response or stream chunk.
+
+        Handles:
+        - response.text
+        - candidate content parts
+        - list or tuple responses
+        """
+
+        if response is None:
+            return ""
+
+        if isinstance(
+            response,
+            str,
+        ):
+            return response
+
+        if isinstance(
+            response,
+            (list, tuple),
+        ):
+            return "".join(
+                GeminiClient._extract_response_text(
+                    item
+                )
+                for item in response
+            )
+
+        try:
+            text = getattr(
+                response,
+                "text",
+                None,
+            )
+
+            if text:
+                return str(
+                    text
+                )
+
+        except Exception:
+            pass
+
+        extracted_text: list[str] = []
+
+        candidates = getattr(
+            response,
+            "candidates",
+            None,
+        )
+
+        if not candidates:
+            return ""
+
+        for candidate in candidates:
+            content = getattr(
+                candidate,
+                "content",
+                None,
+            )
+
+            parts = getattr(
+                content,
+                "parts",
+                None,
+            )
+
+            if not parts:
+                continue
+
+            for part in parts:
+                text = getattr(
+                    part,
+                    "text",
+                    None,
+                )
+
+                if text:
+                    extracted_text.append(
+                        str(text)
+                    )
+
+        return "".join(
+            extracted_text
+        )
+
+    @staticmethod
+    def _extract_usage_metadata(
+        response: Any,
+    ) -> tuple[
+        int,
+        int,
+        int,
+    ] | None:
+        """
+        Extract token usage metadata from a response or stream chunk.
+        """
+
+        if response is None:
+            return None
+
+        usage = getattr(
+            response,
+            "usage_metadata",
+            None,
+        )
+
+        if usage is None:
+            return None
+
+        input_tokens = int(
+            getattr(
+                usage,
+                "prompt_token_count",
+                0,
+            )
+            or 0
+        )
+
+        output_tokens = int(
+            getattr(
+                usage,
+                "candidates_token_count",
+                0,
+            )
+            or 0
+        )
+
+        total_tokens = int(
+            getattr(
+                usage,
+                "total_token_count",
+                input_tokens + output_tokens,
+            )
+            or (
+                input_tokens
+                + output_tokens
+            )
+        )
+
+        return (
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        )
+
+    @staticmethod
+    def _build_google_search_tool() -> Tool | None:
+        """
+        Build a Google Search grounding tool when supported.
+
+        Search tool construction is isolated because the installed
+        Vertex AI SDK version may expose different helper methods.
+        """
+
+        try:
+            if hasattr(
+                Tool,
+                "from_google_search",
+            ):
+                return Tool.from_google_search()
+
+        except Exception as exc:
+            logger.debug(
+                "Public Google Search tool helper "
+                "was unavailable: %s",
+                exc,
+            )
+
+        last_error: Exception | None = None
+
+        for module_path in (
+            "google.cloud.aiplatform_v1beta1.types",
+            "google.cloud.aiplatform_v1.types",
+        ):
+            try:
+                gapic_types = __import__(
+                    module_path,
+                    fromlist=["Tool"],
+                )
+
+                gapic_tool_class = (
+                    gapic_types.Tool
+                )
+
+                raw_tool = gapic_tool_class(
+                    google_search=(
+                        gapic_tool_class
+                        .GoogleSearch()
+                    )
+                )
+
+                return Tool._from_gapic(
+                    raw_tool=raw_tool
+                )
+
+            except Exception as exc:
+                last_error = exc
+
+        logger.warning(
+            "Google Search grounding tool could "
+            "not be constructed: %s",
+            last_error,
+        )
+
+        return None
+
+    def _build_search_tool(self) -> Any | None:
+        """Build a search tool using the configured provider's SDK type."""
+
+        if self.provider == "vertex":
+            return self._build_google_search_tool()
+
+        try:
+            return genai_types.Tool(
+                google_search=genai_types.GoogleSearch()
+            )
+        except Exception as exc:
+            logger.warning(
+                "LiteLLM Gemini search tool could not be constructed: %s",
+                exc,
+            )
+            return None
+
+    def _build_generation_config(
+        self,
+        *,
+        temperature: float,
+        max_output_tokens: int,
+        tools: list[Any] | None,
+        response_mime_type: str | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> Any:
+        """Build generation options for Vertex AI or google-genai."""
+
+        if self.provider == "litellm_gemini":
+            return genai_types.GenerateContentConfig(
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                response_mime_type=response_mime_type,
+                response_schema=response_schema,
+                tools=tools,
+            )
+
+        return GenerationConfig(
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            response_mime_type=response_mime_type,
+            response_schema=response_schema,
+        )
+
+    # -----------------------------------------------------------------------
+    # Error handling
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _raise_llm_error(
+        exc: BaseException,
+    ) -> None:
+        """
+        Convert common Vertex AI errors into clearer exceptions.
+
+        Permission errors are raised immediately and must not be
+        retried through streaming fallbacks.
+        """
+
+        error_text = str(
+            exc
+        )
+
+        if isinstance(
+            exc,
+            (
+                PermissionDenied,
+                Forbidden,
+            ),
+        ) or (
+            "aiplatform.endpoints.predict"
+            in error_text
+            and "403" in error_text
+        ):
+            raise PermissionError(
+                "Vertex AI permission denied. The service "
+                "account configured in VERTEX_CREDENTIALS_PATH "
+                "requires aiplatform.endpoints.predict in project "
+                f"'{os.getenv('PROJECT_ID', '')}'. "
+                f"Original error: {error_text}"
+            ) from exc
+
+        if isinstance(
+            exc,
+            (
+                ResourceExhausted,
+                TooManyRequests,
+            ),
+        ):
+            raise RuntimeError(
+                "Vertex AI quota or rate limit was exceeded. "
+                f"Original error: {error_text}"
+            ) from exc
+
+        if isinstance(
+            exc,
+            ServiceUnavailable,
+        ):
+            raise RuntimeError(
+                "Vertex AI is temporarily unavailable. "
+                f"Original error: {error_text}"
+            ) from exc
+
+        if isinstance(
+            exc,
+            GoogleAPIError,
+        ):
+            raise RuntimeError(
+                "Vertex AI request failed. "
+                f"Original error: {error_text}"
+            ) from exc
+
+        raise exc
+
+    # -----------------------------------------------------------------------
+    # Usage tracking
+    # -----------------------------------------------------------------------
+
+    def _record_usage(
+        self,
+        *,
+        operation: str,
+        response: Any,
+        response_text: str,
+        duration_ms: float,
+        estimated_input_tokens: int | None = None,
+        notes: str = "",
+        call_id: str = "",
+    ) -> None:
+        """
+        Record actual usage metadata when available.
+
+        Falls back to estimates if Vertex AI does not return metadata.
+        """
+
+        usage = self._extract_usage_metadata(
+            response
+        )
+
+        metadata_source = "actual"
+
+        if usage is not None:
+            (
+                input_tokens,
+                output_tokens,
+                total_tokens,
+            ) = usage
+
+        else:
+            metadata_source = "estimated"
+
+            input_tokens = max(
+                0,
+                estimated_input_tokens or 0,
+            )
+
+            output_tokens = max(
+                0,
+                len(
+                    response_text.encode(
+                        "utf-8"
+                    )
+                ) // 4,
+            )
+
+            total_tokens = (
+                input_tokens
+                + output_tokens
+            )
+
+        cost, pricing_source = _calculate_cost(
+            self.model_name,
+            input_tokens,
+            output_tokens,
+        )
+
+        with self._usage_totals_lock:
+            self.total_input_tokens += (
+                input_tokens
+            )
+
+            self.total_output_tokens += (
+                output_tokens
+            )
+
+            self.total_cost += cost
+
+        combined_notes = ",".join(
+            value
+            for value in (
+                notes,
+                f"usage={metadata_source}",
+            )
+            if value
+        )
+
+        log_usage(
+            UsageRecord(
+                timestamp=_utc_now(),
+                model=self.model_name,
+                operation=operation,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                cost_inr=cost,
+                duration_ms=round(
+                    duration_ms,
+                    1,
+                ),
+                notes=combined_notes,
+                request_id=_request_id_ctx.get(),
+                session_id=_session_id_ctx.get(),
+                call_id=call_id,
+                user_id=_user_id_ctx.get(),
+                provider=self.usage_provider,
+                token_source=metadata_source,
+                pricing_source=pricing_source,
+                status="success",
+            )
+        )
+
+        logger.info(
+            "LLM usage for %s: %d input, %d output, "
+            "%d total, estimated cost INR %.6f, %.0f ms, "
+            "usage source=%s",
+            operation,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cost,
+            duration_ms,
+            metadata_source,
+        )
+
+    def _record_usage_failure(
+        self,
+        *,
+        operation: str,
+        duration_ms: float,
+        call_id: str,
+        error: BaseException,
+    ) -> None:
+        """
+        Log a failed LLM call so its duration/identity stay visible even
+        though no usable response (and therefore no token count) was
+        returned.
+        """
+
+        log_usage(
+            UsageRecord(
+                timestamp=_utc_now(),
+                model=self.model_name,
+                operation=operation,
+                input_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                cost_inr=0.0,
+                duration_ms=round(
+                    duration_ms,
+                    1,
+                ),
+                notes="usage unavailable after failed request",
+                request_id=_request_id_ctx.get(),
+                session_id=_session_id_ctx.get(),
+                call_id=call_id,
+                user_id=_user_id_ctx.get(),
+                provider=self.usage_provider,
+                token_source="unavailable",
+                pricing_source="n/a",
+                status="error",
+                error_type=type(error).__name__,
+            )
+        )
+
+        logger.warning(
+            "LLM call failed for %s after %.0f ms: %s",
+            operation,
+            duration_ms,
+            error,
+        )
+
+    # -----------------------------------------------------------------------
+    # Low-level generation methods
+    # -----------------------------------------------------------------------
+
+    def _generate_non_streaming(
+        self,
+        *,
+        contents: Any,
+        generation_config: Any,
+        tools: list[Any] | None,
+    ) -> tuple[str, Any]:
+        """
+        Execute one non-streaming generation request.
+        """
+
+        try:
+            if self.provider == "litellm_gemini":
+                if self.litellm_client is None:
+                    raise RuntimeError(
+                        "LiteLLM Gemini client is not initialized."
+                    )
+                response = self.litellm_client.models.generate_content(
+                    model=self.model_name,
+                    contents=contents,
+                    config=generation_config,
+                )
+            else:
+                if self.model is None:
+                    raise RuntimeError(
+                        "Vertex AI Gemini model is not initialized."
+                    )
+                response = self.model.generate_content(
+                    contents,
+                    generation_config=generation_config,
+                    tools=tools,
+                    stream=False,
+                )
+
+        except BaseException as exc:
+            if self.provider == "vertex":
+                self._raise_llm_error(exc)
+            raise
+
+        response_text = (
+            self._extract_response_text(
+                response
+            )
+            .strip()
+        )
+
+        return (
+            response_text,
+            response,
+        )
+
+    def _generate_streaming(
+        self,
+        *,
+        contents: Any,
+        generation_config: Any,
+        tools: list[Any] | None,
+    ) -> tuple[str, Any]:
+        """
+        Execute one streaming generation request using the public API.
+
+        The private method `_generate_content_streaming()` is not used.
+        """
+
+        response_parts: list[str] = []
+        last_chunk: Any = None
+
+        try:
+            if self.provider == "litellm_gemini":
+                if self.litellm_client is None:
+                    raise RuntimeError(
+                        "LiteLLM Gemini client is not initialized."
+                    )
+                stream = self.litellm_client.models.generate_content_stream(
+                    model=self.model_name,
+                    contents=contents,
+                    config=generation_config,
+                )
+            else:
+                if self.model is None:
+                    raise RuntimeError(
+                        "Vertex AI Gemini model is not initialized."
+                    )
+                stream = self.model.generate_content(
+                    contents,
+                    generation_config=generation_config,
+                    tools=tools,
+                    stream=True,
+                )
+
+            for chunk in stream:
+                last_chunk = chunk
+
+                chunk_text = (
+                    self._extract_response_text(
+                        chunk
+                    )
+                )
+
+                if chunk_text:
+                    response_parts.append(
+                        chunk_text
+                    )
+
+        except BaseException as exc:
+            # Authorization errors are immediately raised and are not
+            # sent to the non-streaming fallback.
+            if self.provider == "vertex":
+                self._raise_llm_error(exc)
+            raise
+
+        response_text = (
+            "".join(response_parts)
+            .strip()
+        )
+
+        return (
+            response_text,
+            last_chunk,
+        )
+
+    def _execute_generation(
+        self,
+        *,
+        contents: Any,
+        generation_config: Any,
+        tools: list[Any] | None,
+        use_streaming: bool,
+    ) -> tuple[
+        str,
+        Any,
+        str,
+    ]:
+        """
+        Execute a generation request.
+
+        Streaming uses the public Vertex AI method. If streaming returns
+        no text, a non-streaming request is attempted once.
+
+        A streaming exception is not silently retried here because doing
+        so can duplicate billable requests and obscure IAM failures.
+        """
+
+        if not use_streaming:
+            (
+                response_text,
+                response,
+            ) = self._generate_non_streaming(
+                contents=contents,
+                generation_config=(
+                    generation_config
+                ),
+                tools=tools,
+            )
+
+            return (
+                response_text,
+                response,
+                "non_streaming",
+            )
+
+        (
+            response_text,
+            streaming_response,
+        ) = self._generate_streaming(
+            contents=contents,
+            generation_config=(
+                generation_config
+            ),
+            tools=tools,
+        )
+
+        if response_text:
+            return (
+                response_text,
+                streaming_response,
+                "streaming",
+            )
+
+        logger.warning(
+            "The streaming response completed without "
+            "text. Executing one non-streaming fallback."
+        )
+
+        (
+            fallback_text,
+            fallback_response,
+        ) = self._generate_non_streaming(
+            contents=contents,
+            generation_config=(
+                generation_config
+            ),
+            tools=tools,
+        )
+
+        return (
+            fallback_text,
+            fallback_response,
+            "non_streaming_fallback",
+        )
+
+    # -----------------------------------------------------------------------
+    # Public generation APIs
+    # -----------------------------------------------------------------------
+
+    def generate(
+        self,
+        prompt: str,
+        operation: str = "generate",
+        temperature: float = 0.2,
+        max_output_tokens: int = 8192,
+        enable_search: Optional[bool] = False,
+        response_mime_type: Optional[str] = None,
+        response_schema: Optional[dict[str, Any]] = None,
+        require_search: bool = False,
+    ) -> str:
+        """
+        Generate text from a prompt.
+        """
+
+        if not isinstance(
+            prompt,
+            str,
+        ) or not prompt.strip():
+            raise ValueError(
+                "prompt must be a non-empty string."
+            )
+
+        started_at = time.monotonic()
+        call_id = uuid.uuid4().hex
+
+        google_search_tool = (
+            self._build_search_tool()
+            if enable_search
+            else None
+        )
+
+        if (
+            enable_search
+            and google_search_tool is None
+        ):
+            if require_search:
+                raise RuntimeError(
+                    "Google Search was required for this request, but the search tool "
+                    "could not be constructed."
+                )
+            logger.warning(
+                "Search was requested, but the Google "
+                "Search tool is unavailable. Continuing "
+                "without search."
+            )
+
+        tools = (
+            [google_search_tool]
+            if google_search_tool
+            else None
+        )
+
+        generation_config = self._build_generation_config(
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            tools=tools,
+            response_mime_type=response_mime_type,
+            response_schema=response_schema,
+        )
+
+        logger.info(
+            "Starting LLM request: operation=%s, "
+            "streaming=%s, search=%s, timeout=%ss",
+            operation,
+            ENABLE_LLM_STREAMING,
+            bool(google_search_tool),
+            GENERATE_TIMEOUT_SECONDS,
+        )
+
+        def _call() -> tuple[
+            str,
+            Any,
+            str,
+        ]:
+            return self._execute_generation(
+                contents=prompt,
+                generation_config=(
+                    generation_config
+                ),
+                tools=tools,
+                use_streaming=(
+                    ENABLE_LLM_STREAMING
+                ),
+            )
+
+        try:
+            (
+                response_text,
+                response,
+                execution_mode,
+            ) = self._run_with_timeout(
+                _call,
+                GENERATE_TIMEOUT_SECONDS,
+            )
+        except BaseException as exc:
+            self._record_usage_failure(
+                operation=operation,
+                duration_ms=(
+                    time.monotonic() - started_at
+                ) * 1000,
+                call_id=call_id,
+                error=exc,
+            )
+            raise
+
+        duration_ms = (
+            time.monotonic()
+            - started_at
+        ) * 1000
+
+        self._record_usage(
+            operation=operation,
+            response=response,
+            response_text=response_text,
+            duration_ms=duration_ms,
+            estimated_input_tokens=max(
+                1,
+                len(
+                    prompt.encode(
+                        "utf-8"
+                    )
+                ) // 4,
+            ),
+            notes=(
+                f"mode={execution_mode},"
+                f"files=0,"
+                f"search={bool(google_search_tool)}"
+            ),
+            call_id=call_id,
+        )
+
+        return response_text
+
+    def generate_with_files(
+        self,
+        prompt: str,
+        file_paths: list[str],
+        operation: str = "generate_with_files",
+        temperature: float = 0.2,
+        max_output_tokens: int = 8192,
+        enable_search: Optional[bool] = False,
+    ) -> str:
+        """
+        Generate text from a prompt and one or more local files.
+
+        Supported file handling depends on the selected Gemini model.
+        Each local file is included inline using its resolved MIME type.
+        """
+
+        if not isinstance(
+            prompt,
+            str,
+        ) or not prompt.strip():
+            raise ValueError(
+                "prompt must be a non-empty string."
+            )
+
+        if not isinstance(
+            file_paths,
+            list,
+        ):
+            raise TypeError(
+                "file_paths must be a list of file paths."
+            )
+
+        started_at = time.monotonic()
+        call_id = uuid.uuid4().hex
+
+        estimated_input_tokens = (
+            self._estimate_tokens_from_parts(
+                prompt,
+                file_paths,
+            )
+        )
+
+        if (
+            enable_search
+            and estimated_input_tokens
+            > SEARCH_TOKEN_THRESHOLD
+        ):
+            logger.info(
+                "Disabling search because the estimated "
+                "input size is %d tokens, above the "
+                "configured threshold of %d.",
+                estimated_input_tokens,
+                SEARCH_TOKEN_THRESHOLD,
+            )
+
+            enable_search = False
+
+        google_search_tool = (
+            self._build_search_tool()
+            if enable_search
+            else None
+        )
+
+        if (
+            enable_search
+            and google_search_tool is None
+        ):
+            logger.warning(
+                "Search was requested, but the Google "
+                "Search tool is unavailable. Continuing "
+                "without search."
+            )
+
+        tools = (
+            [google_search_tool]
+            if google_search_tool
+            else None
+        )
+
+        generation_config = self._build_generation_config(
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            tools=tools,
+        )
+
+        contents: list[Any] = [
+            prompt
+        ]
+
+        for file_path in file_paths:
+            path = Path(
+                file_path
+            )
+
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"Input file was not found: {path}"
+                )
+
+            mime_type = self._resolve_mime_type(
+                str(path)
+            )
+
+            file_data = path.read_bytes()
+
+            if self.provider == "litellm_gemini":
+                content_part = genai_types.Part.from_bytes(
+                    data=file_data,
+                    mime_type=mime_type,
+                )
+            else:
+                content_part = Part.from_data(
+                    data=file_data,
+                    mime_type=mime_type,
+                )
+            contents.append(content_part)
+
+            logger.debug(
+                "Added LLM input file: path=%s, "
+                "mime_type=%s, size=%d bytes",
+                path,
+                mime_type,
+                len(file_data),
+            )
+
+        logger.info(
+            "Starting LLM request: operation=%s, "
+            "files=%d, streaming=%s, search=%s, "
+            "estimated_input_tokens=%d, timeout=%ss",
+            operation,
+            len(file_paths),
+            ENABLE_LLM_STREAMING,
+            bool(google_search_tool),
+            estimated_input_tokens,
+            GENERATE_TIMEOUT_SECONDS,
+        )
+
+        def _call() -> tuple[
+            str,
+            Any,
+            str,
+        ]:
+            return self._execute_generation(
+                contents=contents,
+                generation_config=(
+                    generation_config
+                ),
+                tools=tools,
+                use_streaming=(
+                    ENABLE_LLM_STREAMING
+                ),
+            )
+
+        try:
+            (
+                response_text,
+                response,
+                execution_mode,
+            ) = self._run_with_timeout(
+                _call,
+                GENERATE_TIMEOUT_SECONDS,
+            )
+        except BaseException as exc:
+            self._record_usage_failure(
+                operation=operation,
+                duration_ms=(
+                    time.monotonic() - started_at
+                ) * 1000,
+                call_id=call_id,
+                error=exc,
+            )
+            raise
+
+        duration_ms = (
+            time.monotonic()
+            - started_at
+        ) * 1000
+
+        self._record_usage(
+            operation=operation,
+            response=response,
+            response_text=response_text,
+            duration_ms=duration_ms,
+            estimated_input_tokens=(
+                estimated_input_tokens
+            ),
+            notes=(
+                f"mode={execution_mode},"
+                f"files={len(file_paths)},"
+                f"search={bool(google_search_tool)}"
+            ),
+            call_id=call_id,
+        )
+
+        return response_text
+
+    # -----------------------------------------------------------------------
+    # Session summary
+    # -----------------------------------------------------------------------
+
+    def get_session_summary(
+        self,
+    ) -> dict[str, Any]:
+        """
+        Return token and cost totals for this client instance.
+        """
+
+        with self._usage_totals_lock:
+            return {
+                "model": self.model_name,
+                "provider": self.provider,
+                "base_url": self.litellm_base_url,
+                "project_id": self.project_id,
+                "location": self.location,
+                "credential_type": (
+                    self.credential_description
+                ),
+                "service_account": (
+                    self.service_account_email
+                ),
+                "streaming_enabled": (
+                    ENABLE_LLM_STREAMING
+                ),
+                "total_input_tokens": (
+                    self.total_input_tokens
+                ),
+                "total_output_tokens": (
+                    self.total_output_tokens
+                ),
+                "total_tokens": (
+                    self.total_input_tokens
+                    + self.total_output_tokens
+                ),
+                "total_cost_inr": round(
+                    self.total_cost,
+                    6,
+                ),
+            }
+
+    def print_session_summary(
+        self,
+    ) -> None:
+        """
+        Print the current LLM usage summary.
+        """
+
+        summary = (
+            self.get_session_summary()
+        )
+
+        print(
+            "\n"
+            + "=" * 60
+        )
+
+        print(
+            "LLM SESSION SUMMARY"
+        )
+
+        print(
+            "=" * 60
+        )
+
+        print(
+            f"Model:          "
+            f"{summary['model']}"
+        )
+
+        print(
+            f"Project:        "
+            f"{summary['project_id']}"
+        )
+
+        print(
+            f"Location:       "
+            f"{summary['location']}"
+        )
+
+        print(
+            f"Service acct:   "
+            f"{summary['service_account']}"
+        )
+
+        print(
+            f"Streaming:      "
+            f"{summary['streaming_enabled']}"
+        )
+
+        print(
+            f"Input tokens:   "
+            f"{summary['total_input_tokens']:,}"
+        )
+
+        print(
+            f"Output tokens:  "
+            f"{summary['total_output_tokens']:,}"
+        )
+
+        print(
+            f"Total tokens:   "
+            f"{summary['total_tokens']:,}"
+        )
+
+        print(
+            f"Estimated cost: "
+            f"INR {summary['total_cost_inr']:.6f}"
+        )
+
+        print(
+            "=" * 60
+        )
