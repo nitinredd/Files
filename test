@@ -2,28 +2,22 @@
 LLM integration module with token tracking and cost logging.
 
 This module calls Gemini through either Vertex AI or the configured
-LiteLLM native Gemini route.
+LiteLLM gateway's OpenAI-compatible /chat/completions route.
 
 Credential separation:
 
-- Vertex AI:
+Credential separation:
     VERTEX_CREDENTIALS_PATH
-
-- LiteLLM gateway behind Identity-Aware Proxy (IAP):
-    LITELLM_IAP_AUDIENCE            (IAP OAuth client ID; enables auto-refresh)
-    LITELLM_IAP_CREDENTIALS_PATH    (optional SA key used to mint the ID token)
-    LITELLM_IAP_IMPERSONATE_SA      (optional; local runs via ADC impersonation)
-    LITELLM_IAP_TOKEN               (static token; dev only, expires in ~1 hour)
 
 - Google Cloud Storage:
     GCS_CREDENTIALS_PATH
 
-This module intentionally does not read GCS_CREDENTIALS_PATH or
-GOOGLE_APPLICATION_CREDENTIALS.
+This module intentionally does not read GCS_CREDENTIALS_PATH.
 """
 
 from __future__ import annotations
 
+import base64
 import csv
 import json
 import logging
@@ -39,8 +33,6 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
 import google.auth
-from google import genai
-from google.genai import types as genai_types
 from google.api_core.exceptions import (
     Forbidden,
     GoogleAPIError,
@@ -49,8 +41,6 @@ from google.api_core.exceptions import (
     ServiceUnavailable,
     TooManyRequests,
 )
-from google.auth import _cloud_sdk, compute_engine, impersonated_credentials
-from google.auth import exceptions as google_auth_exceptions
 from google.auth.credentials import Credentials
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
@@ -550,151 +540,6 @@ def summarize_usage_for_request(
 
 
 # ---------------------------------------------------------------------------
-# IAP token provider (LiteLLM gateway behind Identity-Aware Proxy)
-# ---------------------------------------------------------------------------
-
-_IAP_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
-
-
-class _IapTokenProvider:
-    """
-    Mint and cache a Google OIDC ID token for an IAP-protected gateway.
-
-    ID tokens expire after one hour, so a token pasted into the environment
-    breaks any process that runs longer than that. This provider refreshes
-    the token shortly before it expires.
-
-    Credential resolution (GOOGLE_APPLICATION_CREDENTIALS is never read, so
-    the GCS credential cannot be picked up by accident):
-
-    1. LITELLM_IAP_CREDENTIALS_PATH: service-account key file
-    2. LITELLM_IAP_IMPERSONATE_SA: impersonate this service account. The
-       caller is the gcloud ADC file (``gcloud auth application-default
-       login``) if present, otherwise the VM / Cloud Run runtime service
-       account. The caller needs roles/iam.serviceAccountTokenCreator (or
-       roles/iam.serviceAccountOpenIdTokenCreator) on the target account.
-    3. Metadata server: the Cloud Run / GCE runtime service account
-
-    The resulting principal needs "IAP-secured Web App User" on the gateway.
-    """
-
-    def __init__(self, audience: str) -> None:
-        self.audience = audience
-        self.description = ""
-        self.source_description = ""
-        self._credentials: Any = None
-        self._lock = threading.Lock()
-
-    @staticmethod
-    def _impersonation_source() -> tuple[Any, str]:
-        """
-        Resolve the impersonating caller without google.auth.default(),
-        which would honour GOOGLE_APPLICATION_CREDENTIALS first and could
-        silently pick up the GCS or Vertex key.
-        """
-
-        adc_path = Path(
-            _cloud_sdk.get_application_default_credentials_path()
-        )
-        if adc_path.is_file():
-            credentials, _ = google.auth.load_credentials_from_file(
-                str(adc_path),
-                scopes=_IAP_SCOPES,
-            )
-            principal = (
-                getattr(credentials, "service_account_email", None)
-                or getattr(credentials, "account", None)
-                or "gcloud ADC user (account not recorded in file)"
-            )
-            return credentials, f"{principal} via {adc_path}"
-
-        return (
-            compute_engine.Credentials(scopes=_IAP_SCOPES),
-            "metadata-server runtime service account",
-        )
-
-    def _build_credentials(self) -> Any:
-        key_path = GeminiClient._clean_env_value(
-            os.getenv("LITELLM_IAP_CREDENTIALS_PATH")
-        )
-        if key_path:
-            path = Path(key_path).expanduser()
-            if not path.is_file():
-                raise FileNotFoundError(
-                    f"IAP service-account JSON was not found: {path}"
-                )
-            self.description = f"iap_service_account_file:{path.name}"
-            return service_account.IDTokenCredentials.from_service_account_file(
-                str(path),
-                target_audience=self.audience,
-            )
-
-        impersonate_sa = GeminiClient._clean_env_value(
-            os.getenv("LITELLM_IAP_IMPERSONATE_SA")
-        )
-        if impersonate_sa:
-            source_credentials, self.source_description = (
-                self._impersonation_source()
-            )
-            logger.info(
-                "IAP token: %s impersonating %s",
-                self.source_description,
-                impersonate_sa,
-            )
-            target_credentials = impersonated_credentials.Credentials(
-                source_credentials=source_credentials,
-                target_principal=impersonate_sa,
-                target_scopes=_IAP_SCOPES,
-            )
-            self.description = f"iap_impersonated:{impersonate_sa}"
-            return impersonated_credentials.IDTokenCredentials(
-                target_credentials,
-                target_audience=self.audience,
-                include_email=True,
-            )
-
-        self.description = "iap_metadata_server"
-        return compute_engine.IDTokenCredentials(
-            Request(),
-            target_audience=self.audience,
-            use_metadata_identity_endpoint=True,
-        )
-
-    def get_token(self) -> str:
-        """Return a valid ID token, refreshing it when close to expiry."""
-
-        with self._lock:
-            if self._credentials is None:
-                self._credentials = self._build_credentials()
-
-            # ``valid`` is False when there is no token yet or it is
-            # within google-auth's refresh window of expiring.
-            if not self._credentials.valid:
-                try:
-                    self._credentials.refresh(Request())
-                except google_auth_exceptions.RefreshError as exc:
-                    caller = (
-                        f"; caller={self.source_description}"
-                        if self.source_description
-                        else ""
-                    )
-                    raise google_auth_exceptions.RefreshError(
-                        f"Could not mint IAP ID token ({self.description}"
-                        f"{caller}; audience={self.audience}): {exc}"
-                    ) from exc
-
-            token = self._credentials.token
-
-        if not token:
-            raise RuntimeError(
-                "IAP ID-token minting returned an empty token for "
-                f"audience {self.audience!r} ({self.description})."
-            )
-
-        return token
-
-
-# ---------------------------------------------------------------------------
 # Gemini client
 # ---------------------------------------------------------------------------
 
@@ -702,7 +547,7 @@ class GeminiClient:
     """
     Gemini client with:
 
-    - Vertex AI or LiteLLM native Gemini routing
+    - Vertex AI or LiteLLM (OpenAI-compatible) routing
     - Local-file input support
     - Optional streaming
     - Request timeout handling
@@ -729,9 +574,8 @@ class GeminiClient:
         directly here. This prevents the GCS credential from being
         selected accidentally.
 
-        Set LLM_PROVIDER=litellm_gemini to use the LiteLLM /gemini route.
-        When the gateway sits behind IAP, set LITELLM_IAP_AUDIENCE (see
-        _IapTokenProvider); LITELLM_IAP_TOKEN is a short-lived fallback.
+        Set LLM_PROVIDER=litellm_gemini to use the LiteLLM gateway's
+        OpenAI-compatible /chat/completions route.
         """
 
         self.provider = (
@@ -781,12 +625,7 @@ class GeminiClient:
         )
 
         self.litellm_base_url: str | None = None
-        self.litellm_client: genai.Client | None = None
-        self._litellm_api_key: str | None = None
-        self._litellm_client_token: str | None = None
-        self._litellm_client_lock = threading.Lock()
-        self._iap_provider: _IapTokenProvider | None = None
-        self._iap_static_token: str | None = None
+        self.litellm_client: Any = None
         self.credentials: Credentials | None = None
         self.credential_description = ""
         self.service_account_email = ""
@@ -811,57 +650,37 @@ class GeminiClient:
                 )
 
             base_url = base_url.rstrip("/")
-            self.litellm_base_url = (
-                base_url
-                if base_url.endswith("/gemini")
-                else f"{base_url}/gemini"
-            )
-            self._litellm_api_key = api_key
+            # The OpenAI-compatible route is served from the gateway root
+            # (/chat/completions or /v1/chat/completions). Accept an older
+            # value that still points at the /gemini passthrough.
+            if base_url.endswith("/gemini"):
+                base_url = base_url[: -len("/gemini")]
+            self.litellm_base_url = base_url
+            self.credential_description = "litellm_api_key"
 
-            iap_audience = self._clean_env_value(
-                os.getenv("LITELLM_IAP_AUDIENCE")
-            )
-            self._iap_static_token = self._clean_env_value(
-                os.getenv("LITELLM_IAP_TOKEN")
-            )
-            if iap_audience:
-                self._iap_provider = _IapTokenProvider(iap_audience)
-            elif self._iap_static_token:
-                logger.warning(
-                    "Using static LITELLM_IAP_TOKEN. Google ID tokens "
-                    "expire after about 1 hour; set LITELLM_IAP_AUDIENCE "
-                    "for automatic refresh."
-                )
-            else:
-                logger.warning(
-                    "No IAP credential configured (LITELLM_IAP_AUDIENCE "
-                    "or LITELLM_IAP_TOKEN). If %s is behind IAP, every "
-                    "request will fail with 401 'Invalid IAP "
-                    "credentials: empty token'.",
-                    self.litellm_base_url,
-                )
+            try:
+                from openai import OpenAI
+            except ImportError as exc:
+                raise ImportError(
+                    "LLM_PROVIDER=litellm_gemini requires the openai "
+                    "package: pip install openai"
+                ) from exc
 
-            # Build eagerly so IAP credential problems surface at startup
-            # instead of on the first report request.
-            self._get_litellm_client()
-
-            if self._iap_provider is not None:
-                iap_description = self._iap_provider.description
-            elif self._iap_static_token:
-                iap_description = "iap_static_token"
-            else:
-                iap_description = "no_iap"
-            self.credential_description = (
-                f"litellm_api_key+{iap_description}"
+            # Sends Authorization: Bearer <LITELLM_API_KEY>, same as curl.
+            # max_retries=0: no silent retries of billable requests; the
+            # request timeout matches GENERATE_TIMEOUT_SECONDS.
+            self.litellm_client = OpenAI(
+                api_key=api_key,
+                base_url=self.litellm_base_url,
+                timeout=GENERATE_TIMEOUT_SECONDS,
+                max_retries=0,
             )
 
             logger.info(
-                "Initialized LiteLLM Gemini: base_url=%s, model=%s, "
-                "streaming=%s, credentials=%s",
+                "Initialized LiteLLM Gemini: base_url=%s, model=%s, streaming=%s",
                 self.litellm_base_url,
                 self.model_name,
                 ENABLE_LLM_STREAMING,
-                self.credential_description,
             )
 
         elif self.provider == "vertex":
@@ -943,55 +762,6 @@ class GeminiClient:
             self.model_name
         )
 
-
-    def _current_iap_token(self) -> str | None:
-        """Return the IAP token to send, or None when IAP is not configured."""
-
-        if self._iap_provider is not None:
-            return self._iap_provider.get_token()
-
-        return self._iap_static_token
-
-    def _get_litellm_client(self) -> genai.Client:
-        """
-        Return a LiteLLM client whose IAP header carries a valid token.
-
-        google-genai fixes headers when the client is constructed, so the
-        client is rebuilt whenever the IAP token rotates (about hourly).
-        In-flight requests keep their existing client object.
-        """
-
-        if self._litellm_api_key is None or self.litellm_base_url is None:
-            raise RuntimeError("LiteLLM Gemini client is not initialized.")
-
-        iap_token = self._current_iap_token()
-
-        with self._litellm_client_lock:
-            if (
-                self.litellm_client is not None
-                and iap_token == self._litellm_client_token
-            ):
-                return self.litellm_client
-
-            # LiteLLM reads x-litellm-api-key in preference to
-            # Authorization, which leaves Authorization free for IAP.
-            # google-genai does not overwrite Authorization in API-key mode.
-            gateway_headers = {
-                "x-litellm-api-key": self._litellm_api_key,
-            }
-            if iap_token:
-                gateway_headers["Authorization"] = f"Bearer {iap_token}"
-
-            self.litellm_client = genai.Client(
-                api_key=self._litellm_api_key,
-                http_options=genai_types.HttpOptions(
-                    base_url=self.litellm_base_url,
-                    headers=gateway_headers,
-                ),
-            )
-            self._litellm_client_token = iap_token
-
-            return self.litellm_client
 
     # -----------------------------------------------------------------------
     # Environment and credential helpers
@@ -1367,6 +1137,28 @@ class GeminiClient:
         except Exception:
             pass
 
+        # OpenAI-compatible response (message) or stream chunk (delta).
+        choices = getattr(
+            response,
+            "choices",
+            None,
+        )
+
+        if choices is not None:
+            choice_text: list[str] = []
+
+            for choice in choices:
+                message = (
+                    getattr(choice, "message", None)
+                    or getattr(choice, "delta", None)
+                )
+                content = getattr(message, "content", None)
+
+                if content:
+                    choice_text.append(str(content))
+
+            return "".join(choice_text)
+
         extracted_text: list[str] = []
 
         candidates = getattr(
@@ -1432,7 +1224,32 @@ class GeminiClient:
         )
 
         if usage is None:
-            return None
+            # OpenAI-compatible usage block from the LiteLLM gateway.
+            openai_usage = getattr(
+                response,
+                "usage",
+                None,
+            )
+
+            if openai_usage is None:
+                return None
+
+            input_tokens = int(
+                getattr(openai_usage, "prompt_tokens", 0) or 0
+            )
+            output_tokens = int(
+                getattr(openai_usage, "completion_tokens", 0) or 0
+            )
+            total_tokens = int(
+                getattr(openai_usage, "total_tokens", 0)
+                or (input_tokens + output_tokens)
+            )
+
+            return (
+                input_tokens,
+                output_tokens,
+                total_tokens,
+            )
 
         input_tokens = int(
             getattr(
@@ -1443,7 +1260,7 @@ class GeminiClient:
             or 0
         )
 
-        candidates_tokens = int(
+        output_tokens = int(
             getattr(
                 usage,
                 "candidates_token_count",
@@ -1451,19 +1268,6 @@ class GeminiClient:
             )
             or 0
         )
-
-        # Gemini 2.5 bills thinking tokens at the output rate but reports
-        # them separately from candidates_token_count.
-        thoughts_tokens = int(
-            getattr(
-                usage,
-                "thoughts_token_count",
-                0,
-            )
-            or 0
-        )
-
-        output_tokens = candidates_tokens + thoughts_tokens
 
         total_tokens = int(
             getattr(
@@ -1550,16 +1354,9 @@ class GeminiClient:
         if self.provider == "vertex":
             return self._build_google_search_tool()
 
-        try:
-            return genai_types.Tool(
-                google_search=genai_types.GoogleSearch()
-            )
-        except Exception as exc:
-            logger.warning(
-                "LiteLLM Gemini search tool could not be constructed: %s",
-                exc,
-            )
-            return None
+        # LiteLLM maps this OpenAI-style tool to Gemini Google Search
+        # grounding.
+        return {"googleSearch": {}}
 
     def _build_generation_config(
         self,
@@ -1570,16 +1367,29 @@ class GeminiClient:
         response_mime_type: str | None = None,
         response_schema: dict[str, Any] | None = None,
     ) -> Any:
-        """Build generation options for Vertex AI or google-genai."""
+        """Build generation options for Vertex AI or the LiteLLM gateway."""
 
         if self.provider == "litellm_gemini":
-            return genai_types.GenerateContentConfig(
-                temperature=temperature,
-                max_output_tokens=max_output_tokens,
-                response_mime_type=response_mime_type,
-                response_schema=response_schema,
-                tools=tools,
-            )
+            options: dict[str, Any] = {
+                "temperature": temperature,
+                "max_tokens": max_output_tokens,
+            }
+
+            if tools:
+                options["tools"] = tools
+
+            if response_schema is not None:
+                options["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "response",
+                        "schema": response_schema,
+                    },
+                }
+            elif response_mime_type == "application/json":
+                options["response_format"] = {"type": "json_object"}
+
+            return options
 
         return GenerationConfig(
             temperature=temperature,
@@ -1842,10 +1652,14 @@ class GeminiClient:
 
         try:
             if self.provider == "litellm_gemini":
-                response = self._get_litellm_client().models.generate_content(
+                if self.litellm_client is None:
+                    raise RuntimeError(
+                        "LiteLLM Gemini client is not initialized."
+                    )
+                response = self.litellm_client.chat.completions.create(
                     model=self.model_name,
-                    contents=contents,
-                    config=generation_config,
+                    messages=contents,
+                    **generation_config,
                 )
             else:
                 if self.model is None:
@@ -1894,10 +1708,17 @@ class GeminiClient:
 
         try:
             if self.provider == "litellm_gemini":
-                stream = self._get_litellm_client().models.generate_content_stream(
+                if self.litellm_client is None:
+                    raise RuntimeError(
+                        "LiteLLM Gemini client is not initialized."
+                    )
+                stream = self.litellm_client.chat.completions.create(
                     model=self.model_name,
-                    contents=contents,
-                    config=generation_config,
+                    messages=contents,
+                    stream=True,
+                    # The final chunk then carries token usage.
+                    stream_options={"include_usage": True},
+                    **generation_config,
                 )
             else:
                 if self.model is None:
@@ -2096,13 +1917,19 @@ class GeminiClient:
             GENERATE_TIMEOUT_SECONDS,
         )
 
+        contents: Any = (
+            [{"role": "user", "content": prompt}]
+            if self.provider == "litellm_gemini"
+            else prompt
+        )
+
         def _call() -> tuple[
             str,
             Any,
             str,
         ]:
             return self._execute_generation(
-                contents=prompt,
+                contents=contents,
                 generation_config=(
                     generation_config
                 ),
@@ -2245,9 +2072,11 @@ class GeminiClient:
             tools=tools,
         )
 
-        contents: list[Any] = [
-            prompt
-        ]
+        contents: list[Any] = (
+            [{"type": "text", "text": prompt}]
+            if self.provider == "litellm_gemini"
+            else [prompt]
+        )
 
         for file_path in file_paths:
             path = Path(
@@ -2266,10 +2095,22 @@ class GeminiClient:
             file_data = path.read_bytes()
 
             if self.provider == "litellm_gemini":
-                content_part = genai_types.Part.from_bytes(
-                    data=file_data,
-                    mime_type=mime_type,
+                # Inline base64 data URL; LiteLLM converts it to Gemini
+                # inline data with the same MIME type.
+                data_url = (
+                    f"data:{mime_type};base64,"
+                    f"{base64.b64encode(file_data).decode('ascii')}"
                 )
+                if mime_type.startswith("image/"):
+                    content_part = {
+                        "type": "image_url",
+                        "image_url": {"url": data_url},
+                    }
+                else:
+                    content_part = {
+                        "type": "file",
+                        "file": {"file_data": data_url},
+                    }
             else:
                 content_part = Part.from_data(
                     data=file_data,
@@ -2284,6 +2125,9 @@ class GeminiClient:
                 mime_type,
                 len(file_data),
             )
+
+        if self.provider == "litellm_gemini":
+            contents = [{"role": "user", "content": contents}]
 
         logger.info(
             "Starting LLM request: operation=%s, "
