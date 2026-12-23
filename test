@@ -1,29 +1,590 @@
-The next scope of DocSys automation involves three pharmaceutical risk-assessment documents: Critical Material Attributes of Active Pharmaceutical Ingredients (CMA-API), Critical Material Attributes of Excipients (CMA-Excipient), and Critical Process Parameters (CPP). The objective is to generalize these document types across pharmaceutical products, dosage forms, formulations, manufacturing processes, and delivery systems rather than restrict them to specific products or reference examples.
+"use strict";
+/*
+ * generate_risk_assessment.js — the renderer for the three risk-assessment
+ * documents: CMA-API, CMA-Excipient and CPP.
+ *
+ * It knows nothing about risk assessment. The Python side (risk_assessment_doc)
+ * emits a flat list of typed BLOCKS and this file draws them:
+ *
+ *   heading       a numbered section title (optionally starting a new page)
+ *   paragraph     body text
+ *   caption       a table caption, printed above its table
+ *   matrix        attributes or parameters × drug product CQAs, as a coloured
+ *                 L / M / H grid with ROTATED CQA column headers
+ *   legend        the Low / Medium / High (and NR) meaning table
+ *   justification the per-rating justification table, with the group and the
+ *                 attribute vertically merged across the rows that share them
+ *   table         any plain table (control strategy, abbreviations, change
+ *                 history)
+ *   notes         the notes under a table
+ *
+ * Adding a section is therefore a Python change, never a change here.
+ *
+ * Every page is A4 LANDSCAPE: a matrix of twenty-plus CQA columns does not fit
+ * portrait, and a document whose pages change orientation half way through
+ * reads badly. The page header table repeats on every page, as the approved
+ * reports do.
+ *
+ * Keys beginning with "_" are internal diagnostics from the Python layer and
+ * are never read here.
+ */
 
-A review of the supplied reference documents, including CMA-API, CMA-Excipient, and CPP reports for Aprepitant Injectable Emulsion and CMA-API and CPP reports for Tirzepatide Injection, reveals the following findings:
+var fs   = require("fs");
+var docx = require("docx");
 
-1. Document structure and scientific content: All three document categories are fundamentally scientific risk assessments evaluating relationships between material attributes or manufacturing parameters and drug product Critical Quality Attributes (CQAs). The reports contain initial risk-assessment matrices, scientific justifications for identified risks, updated risk assessments, and justifications explaining changes in risk classification. The supplied Excel workbook additionally defines report-specific sections, table layouts, control strategies, composition information, and supporting evidence requirements. Although the documents share a common risk-assessment purpose, their structures, assessment parameters, and scientific considerations differ.
+var Document            = docx.Document;
+var Packer              = docx.Packer;
+var Paragraph           = docx.Paragraph;
+var TextRun             = docx.TextRun;
+var Table               = docx.Table;
+var TableRow            = docx.TableRow;
+var TableCell           = docx.TableCell;
+var ImageRun            = docx.ImageRun;
+var Header              = docx.Header;
+var Footer              = docx.Footer;
+var AlignmentType       = docx.AlignmentType;
+var BorderStyle         = docx.BorderStyle;
+var WidthType           = docx.WidthType;
+var ShadingType         = docx.ShadingType;
+var VerticalAlign       = docx.VerticalAlign;
+var VerticalMergeType   = docx.VerticalMergeType;
+var TextDirection       = docx.TextDirection;
+var TableLayoutType     = docx.TableLayoutType;
+var PageOrientation     = docx.PageOrientation;
+var SimpleField         = docx.SimpleField;
+var PageBreak           = docx.PageBreak;
+var HeightRule          = docx.HeightRule;
+var convertInchesToTwip = docx.convertInchesToTwip;
 
-2. Product-dependent CQAs: CQAs are not universally fixed across pharmaceutical products. The initial requirements identify Assay, Impurities, and Dissolution as important quality attributes. However, the reviewed references demonstrate that additional CQAs become relevant depending on the dosage form, route of administration, formulation characteristics, and delivery system. Aprepitant Injectable Emulsion includes attributes such as globule size distribution, zeta potential, viscosity, sterility, bacterial endotoxins, and in vitro release. Tirzepatide Injection includes peptide-related quality attributes, osmolality, particulate matter, high-molecular-weight impurities, bioassay, container closure integrity, and device-related attributes such as injection time, activation force, and deliverable volume. Consequently, the relevant CQA set varies with the pharmaceutical product being assessed.
+// ── Page geometry: A4 landscape ──────────────────────────────────────────────
+// docx SWAPS width and height when the orientation is landscape, so these are
+// given as the PORTRAIT edges and come out as 11.69 x 8.27. Handing it the long
+// edge as the width produces a page that is flagged landscape and sized
+// portrait, which Word then lays out 8.27" wide - every table overflows by the
+// difference. The content width is therefore measured from the long edge, never
+// from PAGE_W.
+var PAGE_W = convertInchesToTwip(8.27);    // short edge; docx swaps these
+var PAGE_H = convertInchesToTwip(11.69);   // long edge
+var MAR_L  = convertInchesToTwip(0.5);
+var MAR_R  = convertInchesToTwip(0.5);
+var MAR_T  = convertInchesToTwip(1.75);   // the repeating header table lives here
+var MAR_B  = convertInchesToTwip(0.6);
+var CW     = convertInchesToTwip(11.69) - MAR_L - MAR_R;   // ~10.69"
 
-3. CMA-API assessment characteristics: CMA-API reports evaluate the potential impact of physicochemical, chemical, and biological properties of the drug substance on finished-product quality. Relevant attributes may include particle size distribution, moisture or water content, solubility, polymorphic form, assay, related substances, residual solvents, microbial limits, and bacterial endotoxins. Additional attributes depend on the API's characteristics. For example, the Tirzepatide reference includes peptide-specific considerations such as oligomer content, amino acid ratio, peptide content, and biological activity. The significance of each material attribute depends on its relationship with the formulation and the applicable CQAs. Therefore, an API attribute cannot be assigned a universally applicable risk classification independently of the product context.
+var CLR = {
+  BLACK:  "000000",
+  WHITE:  "FFFFFF",
+  GREY:   "D9D9D9",
+  LOW:    "C6E0B4",        // green
+  MEDIUM: "FFE699",        // amber
+  HIGH:   "FF9999",        // red
+  ORANGE: "E36C0A",
+};
 
-4. CMA-Excipient assessment characteristics: CMA-Excipient reports evaluate the impact of individual excipient attributes on finished-product CQAs. The supplied requirements identify the composition table and excipient COA or specification as minimum supporting inputs, including information such as excipient grade and viscosity where applicable. The Aprepitant reference demonstrates that different excipients require substantially different assessments. Egg lecithin involves phospholipid content, free fatty acids, peroxide value, and other lipid-related properties. Sodium oleate involves pH, sodium content, oleic acid content, and related attributes. Other materials, including soybean oil, sucrose, dehydrated alcohol, sodium hydroxide, and water for injection, have distinct material characteristics and potential quality impacts. Excipient criticality is therefore dependent on material identity, grade, functional role, composition, specifications, and formulation context.
+var F  = "Times New Roman";
+// Half-points. Headings MUST stay larger than the body text they introduce.
+var SZ = { XXS:13, XS:15, SM:17, TEXT:19, SUB:21, SEC:23, DOC:24 };
 
-5. CPP assessment characteristics: CPP reports evaluate the relationship between manufacturing operations, associated process variables, and drug product CQAs. The stated user-input expectation is that users will primarily provide the manufacturing process steps being followed. However, the reference documents demonstrate that each manufacturing operation can involve multiple process parameters. These may include temperature, relative humidity, mixing speed, mixing time, homogenization pressure, filtration pressure, filter integrity, filling speed, fill volume, and stoppering conditions. The applicable parameters depend on the manufacturing operation and product characteristics. Furthermore, identical manufacturing operations can have different quality implications across formulations. For example, mixing conditions relevant to an injectable solution may differ significantly from those relevant to an emulsion or oral solid dosage form.
+function bdr(sz, clr) {
+  return { style: BorderStyle.SINGLE, size: sz || 4, color: clr || CLR.BLACK };
+}
+function allBdr(sz) {
+  var b = bdr(sz);
+  return { top:b, bottom:b, left:b, right:b, insideHorizontal:b, insideVertical:b };
+}
+function shade(fill) { return { fill:fill, type:ShadingType.CLEAR, color:"auto" }; }
+function mg(tight)   {
+  return tight ? { top:10, right:20, bottom:10, left:20 }
+               : { top:30, right:70, bottom:30, left:70 };
+}
+function str(v) { return v === null || v === undefined ? "" : String(v); }
 
-6. Scientific relationships and risk classifications: The risk-assessment matrices use Low, Medium, and High classifications to express the potential impact of individual material attributes or process parameters on specific CQAs. These relationships are not necessarily one-to-one. A single parameter may affect several CQAs, while a single CQA may be influenced by multiple material attributes and manufacturing variables. Risk classification depends on the underlying scientific mechanism, product characteristics, process conditions, existing knowledge, and available evidence. The same parameter-CQA relationship may consequently receive different risk classifications in different pharmaceutical contexts. The scientific justifications accompanying these classifications are essential components of the assessment rather than supplementary descriptions.
+function run(text, opts) {
+  opts = opts || {};
+  return new TextRun({
+    text: str(text), bold: !!opts.bold, italics: !!opts.italics,
+    size: opts.size || SZ.TEXT, font: F, color: opts.color || CLR.BLACK,
+    noProof: true,
+  });
+}
+function para(content, opts) {
+  opts = opts || {};
+  var children = (typeof content === "string") ? [run(content, opts)]
+               : (Array.isArray(content) ? content : [content || run("")]);
+  return new Paragraph({
+    alignment: opts.align || AlignmentType.LEFT,
+    spacing: { before: opts.before == null ? 40 : opts.before,
+               after:  opts.after  == null ? 40 : opts.after,
+               line:   opts.line   || 264 },
+    keepNext: !!opts.keepNext,
+    children: children,
+  });
+}
+function bodyPara(text) {
+  return new Paragraph({
+    alignment: AlignmentType.BOTH,
+    spacing: { before:40, after:60, line:288 },
+    children: [run(text, { size: SZ.TEXT })],
+  });
+}
+function blk()   { return para("", { before:20, after:20 }); }
+function pgBrk() { return new Paragraph({ children: [new PageBreak()] }); }
 
-7. Initial versus updated risk assessment: A significant distinction exists between initial risk and updated risk. Initial assessments consider potential quality impacts before accounting for established or demonstrated controls. Updated assessments consider specifications, manufacturing controls, development studies, experimental batches, process optimization, and other supporting evidence. The reviewed documents contain examples of High and Medium risks being reduced to Low following the establishment of controls. However, some risks remain Medium or High when further evaluation is required. Therefore, updated risk classifications represent evidence-dependent conclusions rather than automatic reductions from the initial assessment.
+function cell(text, opts) {
+  opts = opts || {};
+  var children = opts.children || [new Paragraph({
+    alignment: opts.align || AlignmentType.CENTER,
+    spacing: { before:0, after:0 },
+    children: [run(text, { bold: opts.bold, size: opts.size || SZ.SM,
+                           color: opts.color })],
+  })];
+  var spec = {
+    columnSpan:    opts.cs || 1,
+    rowSpan:       opts.rs || 1,
+    width:         opts.w ? { size: opts.w, type: WidthType.DXA } : undefined,
+    borders:       allBdr(4),
+    shading:       opts.fill ? shade(opts.fill) : undefined,
+    margins:       mg(opts.tight),
+    verticalAlign: opts.valign || VerticalAlign.CENTER,
+    children:      children,
+  };
+  if (opts.merge)         spec.verticalMerge = opts.merge;
+  if (opts.textDirection) spec.textDirection = opts.textDirection;
+  return new TableCell(spec);
+}
+function cellL(text, opts) {
+  opts = opts || {}; opts.align = AlignmentType.LEFT; return cell(text, opts);
+}
 
-8. Product-specific scientific justifications: The reference reports demonstrate that justifications depend on the physical, chemical, biological, and manufacturing characteristics of the product. Examples include moisture uptake affecting API dispensing accuracy, process temperature influencing degradation, homogenization conditions affecting globule size distribution, filter integrity affecting sterility assurance, and excipient composition influencing formulation properties. The Tirzepatide reports additionally demonstrate the significance of peptide sensitivity, dissolved oxygen, pH adjustment, processing duration, and device functionality. Although certain scientific principles are transferable between products, their applicability and resulting risk conclusions remain context-dependent.
+// ── Repeating page header ────────────────────────────────────────────────────
+function buildHeader(meta, logoB64, logoType) {
+  meta = meta || {};
+  var C1 = Math.round(CW * 0.14);
+  var C3 = Math.round(CW * 0.17);
+  var C2 = CW - C1 - C3;
 
-9. Evidence and traceability requirements: The updated assessments frequently reference material specifications, development batches, confirmatory or exhibit batches, process parameters, stability observations, manufacturing records, and supporting studies. Some justifications contain numerical operating conditions and specific document references. Such information represents product-specific evidence and cannot be assumed applicable to unrelated formulations. The reference documents also demonstrate that a proposed control strategy and a demonstrated reduction in risk are not necessarily equivalent. Scientific conclusions must be distinguished from assumptions, proposed controls, and experimentally supported findings.
+  var logoCell;
+  if (logoB64 && logoB64.length > 100) {
+    try {
+      var buf = Buffer.from(logoB64, "base64");
+      var lt  = (str(logoType).indexOf("jpeg") >= 0) ? "jpg" : "png";
+      logoCell = new TableCell({
+        width:{size:C3, type:WidthType.DXA}, borders:allBdr(4), margins:mg(),
+        verticalAlign:VerticalAlign.CENTER,
+        children:[new Paragraph({
+          alignment:AlignmentType.RIGHT, spacing:{before:0, after:0},
+          children:[new ImageRun({type:lt, data:buf,
+                                  transformation:{width:120, height:42}})],
+        })],
+      });
+    } catch (e) { logoCell = cell("", { w:C3 }); }
+  } else {
+    // No logo file in the deployment: the company name keeps the cell honest
+    // rather than leaving a blank box where a mark should be.
+    logoCell = cell(str(meta.company_name) || "", { w:C3, size:SZ.XS });
+  }
 
-10. Regulatory context: The scientific principles underlying CMA and CPP assessments align with pharmaceutical development and quality risk-management concepts described in ICH Q8(R2), ICH Q9(R1), and related regulatory guidance. These guidelines address relationships between material attributes, process parameters, CQAs, risk assessment, and control strategies. FDA and EMA guidance provides broader regulatory and scientific context but does not inherently establish product-specific risk classifications, manufacturing conditions, or experimental conclusions. The applicability of regulatory information must therefore be distinguished from product-specific development evidence.
+  function labelled(label, value, size) {
+    return new Paragraph({
+      alignment: AlignmentType.LEFT, spacing: { before:0, after:0 },
+      children: [run(label, { bold:true, size:size || SZ.XS }),
+                 run(" " + str(value), { size:size || SZ.XS })],
+    });
+  }
+  function fullRow(label, value) {
+    return new TableRow({ children: [new TableCell({
+      columnSpan:3, width:{size:CW, type:WidthType.DXA}, borders:allBdr(4),
+      margins:mg(), verticalAlign:VerticalAlign.CENTER,
+      children:[labelled(label, value)],
+    })]});
+  }
+  function splitRow(l1, v1, l2, v2) {
+    return new TableRow({ children: [
+      new TableCell({ columnSpan:2, width:{size:C1 + C2, type:WidthType.DXA},
+        borders:allBdr(4), margins:mg(), verticalAlign:VerticalAlign.CENTER,
+        children:[labelled(l1, v1)] }),
+      new TableCell({ width:{size:C3, type:WidthType.DXA}, borders:allBdr(4),
+        margins:mg(), verticalAlign:VerticalAlign.CENTER,
+        children:[labelled(l2, v2)] }),
+    ]});
+  }
 
-11. Differences between reference documents and defined report layouts: The supplied Excel workbook defines structures for CMA-API, CMA-Excipient, and CPP reports, including sections that are not consistently present across the supplied reference documents. These include additional control-strategy information, strength-specific evidence, optional batch details, abbreviations, and other risk-related sections. The reference documents also differ in their organization, terminology, assessment coverage, and level of supporting detail. Consequently, the provided references demonstrate variations in actual document content rather than a completely uniform reporting structure.
+  var rows = [
+    new TableRow({ children: [
+      cell("IPDO", { bold:true, size:SZ.DOC, align:AlignmentType.LEFT, w:C1 }),
+      cell(str(meta.document_name), { bold:true, size:SZ.DOC, w:C2 }),
+      logoCell,
+    ]}),
+    fullRow("Title:", meta.title),
+    splitRow("Product:", meta.product_name, "Strength/(s):", meta.strength),
+    splitRow("Document No:", meta.document_no, "Version:", meta.version),
+    splitRow("Department:", meta.department, "Market:", meta.market),
+  ];
+  return new Header({ children: [
+    new Table({ width:{size:CW, type:WidthType.DXA},
+                columnWidths:[C1, C2, C3], layout:TableLayoutType.FIXED,
+                rows:rows }),
+    blk(),
+  ]});
+}
 
-12. Generalization considerations: The combined references establish that CMA and CPP assessments are influenced by several interacting dimensions: API characteristics, excipient properties, dosage form, route of administration, formulation composition, manufacturing operations, delivery system, applicable CQAs, development stage, material specifications, and available experimental evidence. No individual reference document provides a universally applicable set of attributes, process parameters, or risk classifications. Generalization across pharmaceutical products therefore requires recognizing the distinction between broadly applicable scientific principles and relationships that are conditional on specific product characteristics.
+// A simple field carries a cached value between its markers, so the page number
+// is visible in viewers that never recalculate fields.
+function pageField(instr, cached) {
+  try {
+    var f = new SimpleField(instr);
+    f.root.push(new TextRun({ text:String(cached), size:SZ.XS, font:F,
+                              noProof:true }));
+    return f;
+  } catch (e) {
+    return new SimpleField(instr, String(cached));
+  }
+}
 
-Overall finding: CMA-API, CMA-Excipient, and CPP documents share a common scientific foundation but exhibit substantial product-specific variability. Their defining requirement is the scientifically justified evaluation of how material attributes and manufacturing parameters influence finished-product quality, including how established controls and supporting evidence affect the assessed risks. The supplied reference documents provide representative examples of these relationships, while the intended DocSys automation scope extends across pharmaceutical products and dosage forms without being restricted to the APIs, formulations, CQAs, or manufacturing processes represented in those examples.
+function buildFooter() {
+  return new Footer({ children: [
+    new Paragraph({
+      alignment: AlignmentType.LEFT, spacing: { before:0, after:0 },
+      children: [run("Classification: ", { size:SZ.XS }),
+                 run("Confidential", { size:SZ.XS, color:CLR.ORANGE })],
+    }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER, spacing: { before:0, after:0 },
+      children: [run("Page ", { size:SZ.XS }), pageField("PAGE", 1),
+                 run(" of ", { size:SZ.XS }), pageField("NUMPAGES", 1)],
+    }),
+  ]});
+}
+
+// ── First-page reference-guideline table ─────────────────────────────────────
+function buildReferenceTable(meta) {
+  var guideline = str(meta.reference_guideline_no);
+  var legacy    = str(meta.legacy_document_no);
+  if (!guideline && !legacy) return [];
+  var w = [Math.round(CW * 0.26), Math.round(CW * 0.24),
+           Math.round(CW * 0.26)];
+  w.push(CW - w[0] - w[1] - w[2]);
+  return [new Table({
+    width:{size:CW, type:WidthType.DXA}, columnWidths:w,
+    layout:TableLayoutType.FIXED,
+    rows:[new TableRow({ children:[
+      cellL("Reference Guideline No.", { w:w[0], bold:true, size:SZ.XS }),
+      cellL(guideline || "NA",         { w:w[1], size:SZ.XS }),
+      cellL("Legacy Document No.",     { w:w[2], bold:true, size:SZ.XS }),
+      cellL(legacy || "NA",            { w:w[3], size:SZ.XS }),
+    ]})],
+  }), blk()];
+}
+
+// ── Matrix ───────────────────────────────────────────────────────────────────
+function riskFill(text) {
+  var t = str(text).replace(/[^A-Za-z]/g, "").toUpperCase();
+  if (t === "H")  return CLR.HIGH;
+  if (t === "M")  return CLR.MEDIUM;
+  if (t === "L")  return CLR.LOW;
+  return undefined;                       // NR and anything else: no fill
+}
+
+function buildMatrix(block) {
+  var cqas    = block.cqas || [];
+  var grouped = !!block.grouped;
+  var n       = Math.max(cqas.length, 1);
+
+  // ONE label column, as the approved reports have it: a grouped matrix names
+  // the unit operation on a band row inside that column and lists its
+  // parameters beneath, rather than repeating the operation in a column of its
+  // own - a second column would be empty on every row and would take width
+  // away from the CQAs, which are what the matrix is for.
+  var labelShare = n > 24 ? 0.21 : (n > 16 ? 0.24 : 0.30);
+  var labelTotal = Math.round(CW * labelShare);
+  var cqaW   = Math.floor((CW - labelTotal) / n);
+  var widths = [labelTotal];
+  for (var i = 0; i < n; i++) widths.push(cqaW);
+  var total = widths.reduce(function (a, b) { return a + b; }, 0);
+  widths[widths.length - 1] += (CW - total);
+
+  var headSize = n > 26 ? SZ.XXS : (n > 18 ? SZ.XS : SZ.SM);
+  var cellSize = n > 26 ? SZ.XS : SZ.SM;
+  var labelCols = 1;
+
+  // Header: the label column spans both header rows; "Drug Product CQA's"
+  // spans every CQA column above the rotated names.
+  var head1 = [];
+  head1.push(cell(grouped ? (str(block.group_header) || str(block.row_header))
+                          : str(block.row_header),
+                  { bold:true, fill:CLR.GREY, w:widths[0],
+                    size:headSize, rs:2 }));
+  head1.push(new TableCell({
+    columnSpan:n, borders:allBdr(4), shading:shade(CLR.GREY), margins:mg(true),
+    verticalAlign:VerticalAlign.CENTER,
+    children:[para(str(block.cqa_header) || "Drug Product CQA's",
+                   { align:AlignmentType.CENTER, bold:true, size:headSize,
+                     before:0, after:0 })],
+  }));
+
+  var head2 = [];
+  for (var c = 0; c < n; c++) {
+    head2.push(cell(str(cqas[c].abbr || cqas[c].label), {
+      bold:true, fill:CLR.GREY, w:widths[labelCols + c], size:headSize,
+      tight:true, valign:VerticalAlign.BOTTOM,
+      textDirection:TextDirection.BOTTOM_TO_TOP_LEFT_TO_RIGHT,
+    }));
+  }
+
+  // The rotated header row is as tall as the longest CQA name needs and no
+  // taller: a product whose CQAs are all short names should not be given two
+  // inches of empty header on every matrix page.
+  var longest = 0;
+  for (var h = 0; h < n; h++) {
+    longest = Math.max(longest, str(cqas[h].abbr || cqas[h].label).length);
+  }
+  var perChar = (headSize / 2) * 0.52 / 72;        // half-points -> inches
+  var headIn  = Math.min(1.9, Math.max(0.75, longest * perChar + 0.18));
+
+  var rows = [
+    new TableRow({ children:head1, tableHeader:true }),
+    new TableRow({ children:head2, tableHeader:true,
+                   height:{ value: convertInchesToTwip(headIn),
+                            rule: HeightRule.ATLEAST } }),
+  ];
+
+  (block.groups || []).forEach(function (group) {
+    var label = str(group.label);
+    var groupRows = group.rows || [];
+    if (grouped && label) {
+      // A full-width band naming the unit operation: bold on white, exactly as
+      // the approved reports set it. It is kept with the row beneath it, so an
+      // operation never ends a page with its parameters stranded overleaf.
+      rows.push(new TableRow({ children:[new TableCell({
+        columnSpan: labelCols + n, borders:allBdr(4),
+        margins:mg(true), verticalAlign:VerticalAlign.CENTER,
+        children:[para(label, { bold:true, size:cellSize, keepNext:true,
+                                align:AlignmentType.LEFT,
+                                before:20, after:20 })],
+      })]}));
+    }
+    groupRows.forEach(function (r) {
+      var cells = [];
+      cells.push(cellL(str(r.label), { w:widths[labelCols - 1], size:cellSize,
+                                       tight:true }));
+      (r.cells || []).forEach(function (value, index) {
+        cells.push(cell(str(value), { w:widths[labelCols + index],
+                                      size:cellSize, tight:true,
+                                      fill:riskFill(value) }));
+      });
+      rows.push(new TableRow({ children:cells }));
+    });
+  });
+
+  var out = [new Table({ width:{size:CW, type:WidthType.DXA},
+                         columnWidths:widths, layout:TableLayoutType.FIXED,
+                         rows:rows })];
+  (block.footnotes || []).forEach(function (note) {
+    out.push(para(str(note), { size:SZ.XS, before:40, after:20 }));
+  });
+  out.push(blk());
+  return out;
+}
+
+// ── Legend ───────────────────────────────────────────────────────────────────
+function buildLegend(block) {
+  var w = [Math.round(CW * 0.14)];
+  w.push(CW - w[0]);
+  var rows = [new TableRow({ children:[
+    cell("Risk", { bold:true, fill:CLR.GREY, w:w[0] }),
+    cell("Criteria", { bold:true, fill:CLR.GREY, w:w[1] }),
+  ]})];
+  (block.rows || []).forEach(function (r) {
+    rows.push(new TableRow({ children:[
+      cell(str(r.risk), { w:w[0], bold:true, fill:riskFill(str(r.risk).charAt(0)) }),
+      cellL(str(r.text), { w:w[1] }),
+    ]}));
+  });
+  return [new Table({ width:{size:CW, type:WidthType.DXA}, columnWidths:w,
+                      layout:TableLayoutType.FIXED, rows:rows }), blk()];
+}
+
+// ── Justification table ──────────────────────────────────────────────────────
+function buildJustification(block) {
+  var columns = block.columns || [];
+  var grouped = !!block.grouped;
+  var hasUpd  = !!block.has_updated;
+  var n       = columns.length;
+  if (!n) return [];
+
+  // Column widths: the justification takes what is left, and never less than
+  // half the page, because it carries the science.
+  var riskCols = hasUpd ? 2 : 1;
+  var fixed = [];
+  if (grouped) fixed.push(0.13);
+  fixed.push(0.14);                                   // attribute / parameter
+  fixed.push(0.17);                                   // CQAs
+  for (var i = 0; i < riskCols; i++) fixed.push(0.07);
+  var used = fixed.reduce(function (a, b) { return a + b; }, 0);
+  fixed.push(Math.max(0.40, 1 - used));
+  var widths = fixed.map(function (f) { return Math.round(CW * f); });
+  var total = widths.reduce(function (a, b) { return a + b; }, 0);
+  widths[widths.length - 1] += (CW - total);
+
+  var rows = [new TableRow({
+    tableHeader:true,
+    children: columns.map(function (c, index) {
+      return cell(str(c), { bold:true, fill:CLR.GREY, w:widths[index],
+                            size:SZ.SM });
+    }),
+  })];
+
+  var items = block.rows || [];
+  items.forEach(function (item, index) {
+    var prev = index > 0 ? items[index - 1] : null;
+    var sameGroup = !!prev && str(prev.group) === str(item.group);
+    var sameAttr  = sameGroup && !!prev && str(prev.attribute) === str(item.attribute);
+    var cells = [];
+    if (grouped) {
+      cells.push(cellL(sameGroup ? "" : str(item.group), {
+        w:widths[0], bold:true, size:SZ.SM,
+        merge: sameGroup ? VerticalMergeType.CONTINUE : VerticalMergeType.RESTART }));
+    }
+    var base = grouped ? 1 : 0;
+    cells.push(cellL(sameAttr ? "" : str(item.attribute), {
+      w:widths[base], size:SZ.SM,
+      merge: sameAttr ? VerticalMergeType.CONTINUE : VerticalMergeType.RESTART }));
+    cells.push(cellL(str(item.cqas), { w:widths[base + 1], size:SZ.SM }));
+    cells.push(cell(str(item.initial), { w:widths[base + 2], size:SZ.SM,
+                                         fill:riskFill(str(item.initial).charAt(0)) }));
+    if (hasUpd) {
+      cells.push(cell(str(item.updated), { w:widths[base + 3], size:SZ.SM,
+                                           fill:riskFill(str(item.updated).charAt(0)) }));
+    }
+    cells.push(cellL(str(item.justification), { w:widths[widths.length - 1],
+                                                size:SZ.SM }));
+    rows.push(new TableRow({ children:cells }));
+  });
+
+  return [new Table({ width:{size:CW, type:WidthType.DXA}, columnWidths:widths,
+                      layout:TableLayoutType.FIXED, rows:rows }), blk()];
+}
+
+// ── Plain table ──────────────────────────────────────────────────────────────
+function buildTable(block) {
+  var columns = block.columns || [];
+  var n = columns.length;
+  if (!n) return [];
+  var fractions = (block.widths && block.widths.length === n)
+    ? block.widths
+    : columns.map(function () { return 1 / n; });
+  var widths = fractions.map(function (f) { return Math.round(CW * f); });
+  var total = widths.reduce(function (a, b) { return a + b; }, 0);
+  widths[widths.length - 1] += (CW - total);
+
+  var rows = [new TableRow({
+    tableHeader:true,
+    children: columns.map(function (c, index) {
+      return cell(str(c), { bold:true, fill:CLR.GREY, w:widths[index],
+                            size:SZ.SM });
+    }),
+  })];
+  (block.rows || []).forEach(function (r) {
+    rows.push(new TableRow({
+      children: (r || []).map(function (value, index) {
+        var opts = { w:widths[index], size:SZ.SM };
+        return block.align_left === false ? cell(str(value), opts)
+                                          : cellL(str(value), opts);
+      }),
+    }));
+  });
+  return [new Table({ width:{size:CW, type:WidthType.DXA}, columnWidths:widths,
+                      layout:TableLayoutType.FIXED, rows:rows }), blk()];
+}
+
+// ── Block dispatch ───────────────────────────────────────────────────────────
+function renderBlocks(blocks, meta) {
+  var out = [];
+  var first = true;
+  (blocks || []).forEach(function (block) {
+    if (!block || !block.type) return;
+    switch (block.type) {
+      case "heading":
+        if (block.page_break_before && !first) out.push(pgBrk());
+        out.push(para(str(block.text), {
+          bold:true, size: (block.level === 1 ? SZ.SEC : SZ.SUB),
+          before:120, after:60 }));
+        break;
+      case "paragraph":
+        out.push(bodyPara(str(block.text)));
+        break;
+      case "caption":
+        out.push(para(str(block.text), { bold:true, size:SZ.TEXT,
+                                         before:80, after:40 }));
+        break;
+      case "matrix":
+        buildMatrix(block).forEach(function (x) { out.push(x); });
+        break;
+      case "legend":
+        buildLegend(block).forEach(function (x) { out.push(x); });
+        break;
+      case "justification":
+        buildJustification(block).forEach(function (x) { out.push(x); });
+        break;
+      case "table":
+        buildTable(block).forEach(function (x) { out.push(x); });
+        break;
+      case "notes":
+        (block.items || []).forEach(function (item) {
+          out.push(para("Note: " + str(item), { size:SZ.XS, before:20, after:20 }));
+        });
+        break;
+      case "pagebreak":
+        out.push(pgBrk());
+        break;
+      default:
+        break;
+    }
+    if (block.type === "heading" || block.type === "paragraph") first = false;
+  });
+  return out;
+}
+
+function generateReport(dataPath, outPath) {
+  var data = JSON.parse(fs.readFileSync(dataPath, "utf8"));
+  var meta = data.meta || {};
+  var children = [];
+
+  buildReferenceTable(meta).forEach(function (x) { children.push(x); });
+  renderBlocks(data.blocks, meta).forEach(function (x) { children.push(x); });
+
+  var doc = new Document({
+    settings: { hideSpellingErrors:true, hideGrammaticalErrors:true },
+    styles: { default: { document: { run: { font:F, size:SZ.TEXT,
+                                            color:CLR.BLACK } } } },
+    sections: [{
+      properties: {
+        page: {
+          size: { width:PAGE_W, height:PAGE_H,
+                  orientation:PageOrientation.LANDSCAPE },
+          margin: { top:MAR_T, right:MAR_R, bottom:MAR_B, left:MAR_L },
+        },
+      },
+      headers: { default: buildHeader(meta, data.logo_b64, data.logo_type) },
+      footers: { default: buildFooter() },
+      children: children,
+    }],
+  });
+
+  return Packer.toBuffer(doc).then(function (buf) {
+    fs.writeFileSync(outPath, buf);
+    console.log("Report written: " + outPath + " (" +
+                Math.round(buf.length / 1024) + " KB)");
+  });
+}
+
+var dp = process.argv[2], op = process.argv[3];
+if (!dp || !op) {
+  console.error("Usage: node generate_risk_assessment.js <data.json> <out.docx>");
+  process.exit(1);
+}
+generateReport(dp, op).catch(function (err) {
+  console.error("FATAL:", err.message || err);
+  if (err.stack) console.error(err.stack.split("\n").slice(0, 8).join("\n"));
+  process.exit(1);
+});
